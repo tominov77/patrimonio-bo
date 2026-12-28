@@ -237,6 +237,8 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:'IBM Pl
 .import-btn:active{background:var(--cyan);color:var(--bg)}
 .import-btn:disabled{opacity:.4;cursor:default}
 .dup-tag{font-size:.5rem;color:var(--gold);border:1px solid var(--gold2);border-radius:4px;padding:1px 5px;margin-left:4px;vertical-align:middle}
+.fx-hint{font-size:.55rem;color:var(--textd);margin-top:3px;line-height:1.4}
+
 @media(min-width:560px){
   .hdr{flex-direction:row;align-items:flex-start}
   .hdr-row1{flex-direction:column;align-items:flex-start}
@@ -376,7 +378,16 @@ const SEED = [
 
 // ─── State ─────────────────────────────────────────────────────────────────────
 let transactions = [];
-let fxBuy = 9.54, fxSell = 9.74, fxDate = null, fxErr = false;
+// Tipos de cambio en Bs por unidad. Ultimo valor conocido: tabla BCB del 17/11/2026.
+let fxBuy = 11.70, fxSell = 11.70, fxBrl = 2.02198, fxDate = '17 de noviembre 2026', fxErr = false, fxManual = false;
+const FX_KEY = 'patrimonio-bo-fx';
+try{
+  const savedFx = JSON.parse(localStorage.getItem(FX_KEY) || 'null');
+  if(savedFx && savedFx.usd > 0 && savedFx.brl > 0){
+    fxSell = fxBuy = savedFx.usd; fxBrl = savedFx.brl;
+    fxDate = savedFx.date || fxDate; fxManual = !!savedFx.manual;
+  }
+}catch(e){}
 let currency = 'bs';
 let tab = 'add';
 let filter = 'all';
@@ -385,16 +396,86 @@ let deferredPrompt = null;
 let toastTimer = null;
 let dbSaveTimer = null;
 
+// ─── TC por día ───────────────────────────────────────────────────────────────
+// El BCB publica el TC al final de la tarde. La app guarda cada TC publicado por fecha
+// y cada ingreso/gasto usa el TC vigente a la fecha de la operación.
+const FXH_KEY = 'patrimonio-bo-fxhist';
+let fxHist = {};   // 'YYYY-MM-DD': {usd, brl}
+try{ fxHist = JSON.parse(localStorage.getItem(FXH_KEY) || '{}') || {}; }catch(e){ fxHist = {}; }
+// Valores publicados por el BCB conocidos al crear esta versión
+if(!fxHist['2026-11-13']) fxHist['2026-11-13'] = {usd:11.67};
+if(!fxHist['2026-11-17']) fxHist['2026-11-17'] = {usd:11.70, brl:2.02198};
+let lastFxFetch = 0;
+
+const MESES_ES = {enero:1,febrero:2,marzo:3,abril:4,mayo:5,junio:6,julio:7,agosto:8,septiembre:9,setiembre:9,octubre:10,noviembre:11,diciembre:12};
+function esDateToISO(txt){
+  if(!txt) return null;
+  const m = String(txt).toLowerCase().match(/(\d{1,2})\s+de\s+([a-záéíóú]+)\s+(\d{4})/);
+  if(!m) return null;
+  const mo = MESES_ES[m[2]];
+  if(!mo) return null;
+  return m[3] + '-' + String(mo).padStart(2,'0') + '-' + String(m[1]).padStart(2,'0');
+}
+
+function saveFxHist(){ try{ localStorage.setItem(FXH_KEY, JSON.stringify(fxHist)); }catch(e){} }
+function logFx(dateISO, usd, brl){
+  if(!dateISO || !(usd > 0)) return;
+  const prev = fxHist[dateISO] || {};
+  fxHist[dateISO] = {usd: usd, brl: (brl > 0 ? brl : prev.brl)};
+  saveFxHist();
+}
+
+function curRate(cur){ return cur==='usd' ? fxSell : (cur==='brl' ? fxBrl : 1); }
+
+// TC vigente a una fecha: el de ese día; si no existe, el último publicado antes;
+// si no hay anteriores, el primero conocido; si no hay historial, el actual.
+function rateFor(dateISO, cur){
+  if(cur === 'bs') return 1;
+  const key = (cur === 'usd') ? 'usd' : 'brl';
+  const days = Object.keys(fxHist).filter(d => fxHist[d] && fxHist[d][key] > 0).sort();
+  if(fxHist[dateISO] && fxHist[dateISO][key] > 0) return fxHist[dateISO][key];
+  let best = null;
+  for(const d of days){ if(d <= dateISO) best = d; }
+  if(best) return fxHist[best][key];
+  if(days.length) return fxHist[days[0]][key];
+  return curRate(cur);
+}
+
+function isFlow(t){ return t.type === 'income' || t.type === 'expense'; }
+// Ingresos y gastos: TC del día de la operación. Activos y deudas: TC vigente (valuación de hoy).
+function txRate(t){
+  if(t.currency === 'bs') return 1;
+  if(isFlow(t)) return (t.rate > 0) ? t.rate : rateFor(t.date, t.currency);
+  return curRate(t.currency);
+}
+function txBs(t){ return t.amount * txRate(t); }
+function txUsd(t){
+  if(t.currency === 'usd') return t.amount;
+  const r = isFlow(t) ? rateFor(t.date, 'usd') : fxSell;
+  return txBs(t) / r;
+}
+
+// Al volver a abrir la app, refrescar el TC si pasó más de 1 hora
+document.addEventListener('visibilitychange', () => {
+  if(!document.hidden && Date.now() - lastFxFetch > 3600000) fetchRate();
+});
+// ─── /TC por día ──────────────────────────────────────────────────────────────
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function todayStr(){ return new Date().toISOString().split('T')[0]; }
 
 function fmtBs(n){ return 'Bs '+Number(n).toLocaleString('es-BO',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 function fmtUSD(n){ return '$'+Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 function fmtDate(d){ return new Date(d+'T12:00:00').toLocaleDateString('es-BO',{day:'2-digit',month:'short',year:'numeric'}); }
-function toBs(amount, cur){ return cur==='usd' ? amount*fxSell : amount; }
+function toBs(amount, cur){ if(cur==='usd') return amount*fxSell; if(cur==='brl') return amount*fxBrl; return amount; }
+function fmtBRL(n){ return 'R$ '+Number(n).toLocaleString('es-BO',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 function showAmt(bs){ return currency==='bs' ? fmtBs(bs) : fmtUSD(bs/fxSell); }
-function fmtTx(amount,cur){ return showAmt(toBs(amount,cur)); }
+function fmtTx(t){
+  if(currency==='usd' && t.currency==='usd') return fmtUSD(t.amount);
+  return showAmt(txBs(t));
+}
 function fmtSecondary(amount,cur){
+  if(cur==='brl') return fmtBRL(amount);
   if(currency==='bs'&&cur==='usd') return fmtUSD(amount);
   if(currency==='usd'&&cur==='bs') return fmtBs(amount);
   return null;
@@ -441,49 +522,93 @@ function setDbStatus(s){
 }
 
 // ─── BCB Fetch ─────────────────────────────────────────────────────────────────
+const PROXIES = [
+  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u),
+];
+
+async function fetchWithTimeout(url, ms){
+  const ctl = new AbortController();
+  const t = setTimeout(()=>ctl.abort(), ms);
+  try{ return await fetch(url, {signal: ctl.signal}); } finally { clearTimeout(t); }
+}
+
+function saveFx(){
+  try{ localStorage.setItem(FX_KEY, JSON.stringify({usd:fxSell, brl:fxBrl, date:fxDate, manual:fxManual})); }catch(e){}
+}
+
 async function fetchRate(){
+  lastFxFetch = Date.now();
   document.getElementById('fxContent').innerHTML='<div class="loading">Consultando BCB…</div>';
   try{
-    const res  = await fetch(PROXY + encodeURIComponent(BCB_URL));
-    const html = await res.text();
-    const doc  = new DOMParser().parseFromString(html,'text/html');
-    let buy=null, sell=null, dateStr=null;
+    let html = null;
+    for(const mk of PROXIES){
+      try{
+        const res = await fetchWithTimeout(mk(BCB_URL), 8000);
+        if(res.ok){
+          const txt = await res.text();
+          if(txt && txt.indexOf('BRL') !== -1){ html = txt; break; }
+        }
+      }catch(e){}
+    }
+    if(!html) throw new Error('sin datos');
+    const doc = new DOMParser().parseFromString(html,'text/html');
+    let usd=null, brl=null, dateStr=null;
     doc.querySelectorAll('table tr').forEach(row=>{
-      const cells=[...row.querySelectorAll('td')];
-      if(cells.length>=2){
-        const label=(cells[0]?.textContent||'').trim().toUpperCase();
-        const val=parseFloat((cells[1]?.textContent||'').trim().replace(',','.'));
-        if(!isNaN(val)){
-          if(label.includes('VENTA')&&label.includes('USD')) sell=val;
-          if(label.includes('COMPRA')&&label.includes('USD')) buy=val;
+      const cells=[...row.querySelectorAll('td')].map(c=>(c.textContent||'').trim());
+      if(cells.length>=4){
+        const code=cells[2].toUpperCase();
+        const val=parseFloat(cells[3].replace(/,/g,''));
+        if(!isNaN(val) && val>0){
+          if(code==='USD') usd=val;
+          if(code==='BRL') brl=val;
         }
       }
     });
-    const dm=(doc.body?.textContent||'').match(/(\d{1,2}\s+de\s+\w+\s+de\s+\d{4})/i);
+    const dm=(doc.body?.textContent||'').match(/(\d{1,2}\s+de\s+[A-Za-zÁÉÍÓÚáéíóú]+\s+\d{4})/);
     if(dm) dateStr=dm[1];
-    if(buy&&sell){ fxBuy=buy; fxSell=sell; fxDate=dateStr; fxErr=false; }
-    else { fxErr=true; }
-  } catch { fxErr=true; }
+    if(usd){
+      fxSell=fxBuy=usd; if(brl) fxBrl=brl;
+      fxDate=dateStr||todayStr(); fxErr=false; fxManual=false;
+      logFx(esDateToISO(dateStr)||todayStr(), usd, brl);
+      saveFx();
+    } else { fxErr=true; }
+  } catch(e) { fxErr=true; }
   renderFX();
   renderAll();
+}
+
+function editFx(){
+  const u = prompt('Dólar (Bs por 1 USD):', fxSell);
+  if(u === null) return;
+  const b = prompt('Real brasileño (Bs por 1 BRL):', fxBrl);
+  if(b === null) return;
+  const uv = parseFloat(String(u).replace(',','.')), bv = parseFloat(String(b).replace(',','.'));
+  if(!(uv>0) || !(bv>0)){ showToast('Valores inválidos'); return; }
+  fxSell=fxBuy=uv; fxBrl=bv; fxManual=true; fxErr=false; fxDate='manual '+todayStr();
+  logFx(todayStr(), uv, bv);
+  saveFx(); renderFX(); renderAll();
+  showToast('Tipo de cambio actualizado');
 }
 
 function renderFX(){
   const el=document.getElementById('fxContent');
   if(!el) return;
+  const src = fxManual ? 'Manual' : (fxErr ? '⚠ Sin conexión al BCB · último valor' : 'BCB');
   el.innerHTML=`
     <div class="fx-rates">
-      <div class="fx-rate"><span>COMPRA</span><span>Bs ${fxBuy.toFixed(2)}</span></div>
-      <div class="fx-rate"><span>VENTA</span><span>Bs ${fxSell.toFixed(2)}</span></div>
+      <div class="fx-rate"><span>USD oficial</span><span>Bs ${fxSell.toFixed(2)}</span></div>
+      <div class="fx-rate"><span>BRL real</span><span>Bs ${fxBrl.toFixed(4)}</span></div>
     </div>
     <div class="fx-note">
-      ${fxErr?'⚠ Valor referencial estimado':`BCB · ${fxDate||''}`} · 
-      <a href="${BCB_URL}" target="_blank" rel="noreferrer">bcb.gob.bo</a>
+      ${src} · ${esc(fxDate||'')} ·
+      <a href="${BCB_URL}" target="_blank" rel="noreferrer">bcb.gob.bo</a> ·
+      <a href="#" onclick="editFx();return false;">editar</a>
     </div>`;
 }
 
 // ─── Aggregates ───────────────────────────────────────────────────────────────
-function totalBs(type){ return transactions.filter(t=>t.type===type).reduce((s,t)=>s+toBs(t.amount,t.currency),0); }
+function totalBs(type){ return transactions.filter(t=>t.type===type).reduce((s,t)=>s+txBs(t),0); }
 
 // ─── Currency ─────────────────────────────────────────────────────────────────
 function setCurrency(c){
@@ -545,15 +670,17 @@ function setFormType(type){
   renderContent();
 }
 
+function showsRateField(){ return form.currency !== 'bs' && (form.type === 'income' || form.type === 'expense'); }
+
 function renderForm(){
   const cats=CAT[form.type]||[];
-  const equivHtml = form.amount&&parseFloat(form.amount)>0 ? `
-    <div class="equiv-box fg full">
-      <span class="equiv-lbl">Equiv. BCB ≈</span>
-      ${form.currency==='bs'
-        ? fmtUSD(parseFloat(form.amount)/fxSell)+' USD'
-        : fmtBs(parseFloat(form.amount)*fxSell)+' Bs'}
-    </div>` : '';
+  const rateField = showsRateField() ? `
+      <div class="fg full">
+        <label>TC del día (Bs por ${form.currency==='usd'?'USD':'BRL'})</label>
+        <input type="number" id="fRate" inputmode="decimal" step="0.0001" placeholder="${rateFor(form.date,form.currency).toFixed(4)}" value="${esc(form.fxRate||'')}"
+          oninput="form.fxRate=this.value;updateEquiv()"/>
+        <div class="fx-hint" id="fRateHint"></div>
+      </div>` : '';
 
   return `
   <div class="form-card">
@@ -566,25 +693,27 @@ function renderForm(){
     <div class="fgrid">
       <div class="fg full">
         <label>Descripción</label>
-        <input type="text" id="fDesc" placeholder="Descripción" value="${esc(form.description)}" 
+        <input type="text" id="fDesc" placeholder="Descripción" value="${esc(form.description)}"
           oninput="form.description=this.value" onkeydown="if(event.key==='Enter')submitForm()"/>
       </div>
       <div class="fg">
         <label>Monto</label>
         <input type="number" id="fAmt" inputmode="decimal" placeholder="0.00" value="${form.amount}"
-          oninput="form.amount=this.value;renderContent()"/>
+          oninput="form.amount=this.value;updateEquiv()"/>
       </div>
       <div class="fg">
         <label>Moneda</label>
-        <select id="fCur" onchange="form.currency=this.value;renderContent()">
+        <select id="fCur" onchange="form.currency=this.value;form.fxRate='';renderContent()">
           <option value="bs"${form.currency==='bs'?' selected':''}>Bolivianos (Bs)</option>
           <option value="usd"${form.currency==='usd'?' selected':''}>Dólares (USD)</option>
+          <option value="brl"${form.currency==='brl'?' selected':''}>Reales (BRL)</option>
         </select>
       </div>
-      ${equivHtml}
+      <div class="equiv-box fg full" id="fEquiv" style="display:none"></div>
+      ${rateField}
       <div class="fg">
         <label>Fecha</label>
-        <input type="date" id="fDate" value="${form.date}" onchange="form.date=this.value"/>
+        <input type="date" id="fDate" value="${form.date}" onchange="form.date=this.value;updateEquiv()"/>
       </div>
       <div class="fg">
         <label>Categoría</label>
@@ -599,6 +728,39 @@ function renderForm(){
   </div>`;
 }
 
+// Actualiza equivalente y TC sugerido sin volver a dibujar el formulario (no pierde el foco)
+function updateEquiv(){
+  const box = document.getElementById('fEquiv');
+  const amtEl = document.getElementById('fAmt');
+  const dateEl = document.getElementById('fDate');
+  const curEl = document.getElementById('fCur');
+  const rEl = document.getElementById('fRate');
+  const amt = parseFloat((amtEl ? amtEl.value : form.amount) || '');
+  const cur = curEl ? curEl.value : form.currency;
+  const dt = (dateEl && dateEl.value) ? dateEl.value : form.date;
+  const flow = (form.type === 'income' || form.type === 'expense');
+
+  if(cur !== 'bs' && rEl){
+    const r = rateFor(dt, cur);
+    rEl.placeholder = r.toFixed(4);
+    const hint = document.getElementById('fRateHint');
+    if(hint) hint.textContent = 'Vacío = último TC publicado por el BCB al ' + dt + ': Bs ' + r.toFixed(4);
+  }
+  if(!box) return;
+  if(!(amt > 0)){ box.style.display = 'none'; return; }
+  let html;
+  if(cur === 'bs'){
+    const r = flow ? rateFor(dt, 'usd') : fxSell;
+    html = '<span class="equiv-lbl">Equiv. ≈</span>' + fmtUSD(amt / r) + ' USD';
+  } else {
+    const manual = rEl ? parseFloat(rEl.value) : NaN;
+    const r = flow ? (manual > 0 ? manual : rateFor(dt, cur)) : curRate(cur);
+    html = '<span class="equiv-lbl">Equiv. ≈</span>' + fmtBs(amt * r);
+  }
+  box.innerHTML = html;
+  box.style.display = 'block';
+}
+
 function submitForm(){
   // Always read directly from DOM — oninput is unreliable on iOS PWA
   const descEl = document.getElementById('fDesc');
@@ -606,12 +768,14 @@ function submitForm(){
   const dateEl = document.getElementById('fDate');
   const curEl  = document.getElementById('fCur');
   const catEl  = document.getElementById('fCat');
+  const rateEl = document.getElementById('fRate');
 
   if(descEl) form.description = descEl.value;
   if(amtEl)  form.amount      = amtEl.value;
   if(dateEl) form.date        = dateEl.value;
   if(curEl)  form.currency    = curEl.value;
   if(catEl)  form.category    = catEl.value;
+  if(rateEl) form.fxRate      = rateEl.value;
 
   const desc = form.description.trim();
   const amt  = parseFloat(form.amount);
@@ -620,8 +784,14 @@ function submitForm(){
   if(!amt||amt<=0) return showToast('Ingresá un monto válido');
   if(!form.date)   return showToast('Seleccioná una fecha');
 
-  transactions.unshift({...form, id:'tx-'+Date.now(), amount:amt, description:desc});
-  form.description=''; form.amount='';
+  const tx = {...form, id:'tx-'+Date.now(), amount:amt, description:desc};
+  delete tx.fxRate;
+  if(tx.currency !== 'bs' && (tx.type === 'income' || tx.type === 'expense')){
+    const manual = parseFloat(form.fxRate);
+    tx.rate = manual > 0 ? manual : rateFor(tx.date, tx.currency);
+  }
+  transactions.unshift(tx);
+  form.description=''; form.amount=''; form.fxRate='';
   dbSave();
   renderAll();
   showToast(`${TYPE_LBL[form.type]} registrado ✓`);
@@ -638,10 +808,10 @@ function txItemHtml(t){
     <div class="tx-dot ${t.type}"></div>
     <div class="tx-info">
       <div class="tx-desc">${esc(t.description)}</div>
-      <div class="tx-meta">${esc(t.category)} · ${fmtDate(t.date)} · ${t.currency.toUpperCase()}</div>
+      <div class="tx-meta">${esc(t.category)} · ${fmtDate(t.date)} · ${t.currency.toUpperCase()}${(t.currency!=='bs'&&isFlow(t))?' · TC '+txRate(t).toFixed(2):''}</div>
     </div>
     <div class="tx-right">
-      <div class="tx-amt ${t.type}">${prefix}${fmtTx(t.amount,t.currency)}</div>
+      <div class="tx-amt ${t.type}">${prefix}${fmtTx(t)}</div>
       ${secondary?`<div class="tx-sec">${secondary}</div>`:''}
     </div>
     <button class="del-btn" onclick="deleteTx('${t.id}')">×</button>
@@ -716,15 +886,15 @@ function renderCharts(){
     const mo=transactions.filter(t=>t.date.startsWith(key));
     return{
       label:MONTHS[d.getMonth()],
-      income:mo.filter(t=>t.type==='income').reduce((s,t)=>s+toBs(t.amount,t.currency),0),
-      expense:mo.filter(t=>t.type==='expense').reduce((s,t)=>s+toBs(t.amount,t.currency),0),
+      income:mo.filter(t=>t.type==='income').reduce((s,t)=>s+txBs(t),0),
+      expense:mo.filter(t=>t.type==='expense').reduce((s,t)=>s+txBs(t),0),
     };
   });
   const maxC=Math.max(...chartData.flatMap(d=>[d.income,d.expense]),1);
 
   const catBreak=(type)=>{
     const m={};
-    transactions.filter(t=>t.type===type).forEach(t=>{ m[t.category]=(m[t.category]||0)+toBs(t.amount,t.currency); });
+    transactions.filter(t=>t.type===type).forEach(t=>{ m[t.category]=(m[t.category]||0)+txBs(t); });
     return Object.entries(m).sort((a,b)=>b[1]-a[1]);
   };
 
@@ -774,8 +944,8 @@ function renderCharts(){
       ['Ahorro mensual', showAmt(cf)],
       ['Ratio deuda/activo', ast>0?((totalBs('debt')/ast*100).toFixed(1)+'%'):'N/A'],
       ['Cobertura de gastos', cf>0&&exp>0?(ast/exp/12).toFixed(1)+' meses':'N/A'],
-      ['TC Compra BCB', 'Bs '+fxBuy.toFixed(2)],
-      ['TC Venta BCB',  'Bs '+fxSell.toFixed(2)],
+      ['TC USD (BCB)', 'Bs '+fxSell.toFixed(2)],
+      ['TC BRL (BCB)', 'Bs '+fxBrl.toFixed(4)],
       ['Total registros', String(transactions.length)],
     ].map(([l,v])=>`
       <div class="kpi-row"><span class="kpi-lbl">${l}</span><span class="kpi-val">${v}</span></div>`).join('')}
@@ -791,9 +961,9 @@ function exportExcel(){
   const allRows=transactions.sort((a,b)=>new Date(b.date)-new Date(a.date)).map(t=>({
     'Fecha':t.date,'Tipo':TYPE_LBL[t.type],'Descripción':t.description,'Categoría':t.category,
     'Monto Original':t.amount,'Moneda':t.currency.toUpperCase(),
-    'Monto Bs':+toBs(t.amount,t.currency).toFixed(2),
-    'Monto USD':+(toBs(t.amount,t.currency)/fxSell).toFixed(2),
-    'TC Venta':fxSell,'TC Compra':fxBuy,
+    'Monto Bs':+txBs(t).toFixed(2),
+    'Monto USD':+txUsd(t).toFixed(2),
+    'TC aplicado (Bs por unidad)':+txRate(t).toFixed(4),'TC USD hoy':fxSell,'TC BRL hoy':fxBrl,
   }));
   const ws1=XLSX.utils.json_to_sheet(allRows);
   ws1['!cols']=[{wch:12},{wch:10},{wch:28},{wch:22},{wch:16},{wch:8},{wch:12},{wch:12},{wch:10},{wch:10}];
@@ -803,8 +973,8 @@ function exportExcel(){
     const rows=transactions.filter(t=>t.type===type).map(t=>({
       Fecha:t.date,Descripción:t.description,Categoría:t.category,
       'Monto Original':t.amount,Moneda:t.currency.toUpperCase(),
-      'Monto Bs':+toBs(t.amount,t.currency).toFixed(2),
-      'Monto USD':+(toBs(t.amount,t.currency)/fxSell).toFixed(2),
+      'Monto Bs':+txBs(t).toFixed(2),
+      'Monto USD':+txUsd(t).toFixed(2),
     }));
     if(rows.length) XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),name);
   });
@@ -812,7 +982,7 @@ function exportExcel(){
   const inc=totalBs('income'),exp=totalBs('expense'),ast=totalBs('asset'),dbt=totalBs('debt');
   const resumen=[
     ['RESUMEN FINANCIERO',''],['Generado',new Date().toLocaleString('es-BO')],
-    ['TC Venta BCB',fxSell],['TC Compra BCB',fxBuy],[''],
+    ['TC USD (Bs/USD)',fxSell],['TC BRL (Bs/BRL)',fxBrl],[''],
     ['FLUJO DE CAJA',''],['Ingresos (Bs)',+inc.toFixed(2)],['Gastos (Bs)',+exp.toFixed(2)],
     ['Flujo neto (Bs)',+(inc-exp).toFixed(2)],['Ingresos (USD)',+(inc/fxSell).toFixed(2)],
     ['Gastos (USD)',+(exp/fxSell).toFixed(2)],['Flujo neto (USD)',+((inc-exp)/fxSell).toFixed(2)],[''],
@@ -898,7 +1068,7 @@ function parseBNBExtract(text){
     if(parts.length < 3) continue;
     
     var moneda = parts[1];
-    var cur = (moneda === 'U$S') ? 'usd' : 'bs';
+    var cur = 'bs'; var isUsd = (moneda !== 'BO$');
     // Use the last number (charged amount in Bs)
     var amtStr = parts[parts.length-1];
     var amt = parseFloat(amtStr.replace(',',''));
@@ -908,7 +1078,7 @@ function parseBNBExtract(text){
     if(d.length !== 3) continue;
     
     results.push({
-      desc: desc,
+      desc: isUsd ? desc+' ('+(moneda==='U$S'?'US$':moneda)+' '+parts[parts.length-2]+')' : desc,
       date: d[2]+'-'+d[1]+'-'+d[0],
       amount: amt,
       currency: cur,
@@ -1016,7 +1186,7 @@ function confirmImport(){
 function renderContent(){
   const el=document.getElementById('content');
   if(!el) return;
-  if(tab==='add')       el.innerHTML=renderForm();
+  if(tab==='add'){ el.innerHTML=renderForm(); updateEquiv(); }
   else if(tab==='history')   el.innerHTML=renderHistory();
   else if(tab==='patrimony') el.innerHTML=renderPatrimony();
   else if(tab==='charts')    el.innerHTML=renderCharts();
